@@ -1,9 +1,18 @@
-from typing import Protocol, Callable
-from openai import OpenAI, APITimeoutError
+from json import dumps
+from time import sleep
+from typing import Callable, Protocol, cast
+
+from openai import APITimeoutError, OpenAI
+from openai.types.responses import (
+    FunctionToolParam,
+    ResponseInputItemParam,
+    ResponseInputParam,
+)
+
 from novacommerce.config import Settings
 from novacommerce.schemas import LLMAnswer
-from time import sleep
-
+from novacommerce.tool_calling import ToolRequest
+from novacommerce.tools.registry import ToolResult, ToolSpec
 
 UsageCallback = Callable[[int, int], None]
 
@@ -121,6 +130,95 @@ class OpenAIProvider:
                 retry_available = False
                 sleep(0.25)
 
+    def start_tool_turn(
+        self,
+        instructions: str,
+        input_text: str,
+        tools: tuple[ToolSpec, ...],
+    ) -> LLMAnswer | ToolRequest:
+        if not tools:
+            return self.generate(instructions, input_text)
+        if not input_text.strip():
+            raise ValueError("Input text must not be empty.")
 
+        openai_tools: list[FunctionToolParam] = [
+            {
+                "type": "function",
+                "name": tool.name,
+                "description": tool.description,
+                "parameters": tool.args_model.model_json_schema(),
+                "strict": True,
+            }
+            for tool in tools
+        ]
+        history: ResponseInputParam = [{"role": "user", "content": input_text}]
+        response = self._client.responses.create(
+            model=self._model,
+            instructions=instructions,
+            input=history,
+            tools=openai_tools,
+            parallel_tool_calls=False,
+            text={
+                "format": {
+                    "type": "json_schema",
+                    "name": "LLMAnswer",
+                    "schema": LLMAnswer.model_json_schema(),
+                    "strict": True,
+                }
+            },
+            include=["reasoning.encrypted_content"],
+            max_output_tokens=1024,
+            store=False,
+        )
+        if response.status != "completed":
+            raise RuntimeError(f"Model response was {response.status}.")
+
+        calls = [item for item in response.output if item.type == "function_call"]
+        if not calls:
+            for item in response.output:
+                if item.type == "message" and item.phase != "commentary":
+                    for part in item.content:
+                        if part.type == "output_text":
+                            return LLMAnswer.model_validate_json(part.text)
+            raise RuntimeError("The model did not return a validated answer.")
+        if len(calls) > 1:
+            raise RuntimeError("Expected at most one tool call.")
+
+        call = calls[0]
+        history.extend(
+            cast(ResponseInputItemParam, item.to_dict(mode="json"))
+            for item in response.output
+        )
+
+        def submit_result(call_id: str, result: ToolResult) -> LLMAnswer:
+            final_input: ResponseInputParam = [
+                *history,
+                {
+                    "type": "function_call_output",
+                    "call_id": call_id,
+                    "output": dumps(result, allow_nan=False),
+                },
+            ]
+            final = self._client.responses.parse(
+                model=self._model,
+                instructions=instructions,
+                input=final_input,
+                tools=openai_tools,
+                tool_choice="none",
+                text_format=LLMAnswer,
+                max_output_tokens=1024,
+                store=False,
+            )
+            answer = final.output_parsed
+            if final.status != "completed" or answer is None:
+                raise RuntimeError("No complete, validated answer received.")
+            return answer
+
+        return ToolRequest(
+            name=call.name,
+            arguments=call.arguments,
+            call_id=call.call_id,
+            submit_result=submit_result,
+        )
     def close(self) -> None:
         self._client.close()
